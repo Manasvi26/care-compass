@@ -35,9 +35,19 @@ function recordOrder(rec) {
   ordersById.set(rec.order_id, rec);
   if (rec.ref) orderIdByRef.set(rec.ref, rec.order_id);
 }
-function markPaid(order_id, payment_id) {
+function markPaid(order_id, payment_id, buyer) {
   const rec = ordersById.get(order_id);
-  if (rec) { rec.paid = true; rec.status = 'paid'; rec.payment_id = payment_id || rec.payment_id; }
+  if (rec) {
+    rec.paid = true; rec.status = 'paid'; rec.payment_id = payment_id || rec.payment_id;
+    // Buyer identity from the Razorpay payment entity, when present. Stored so a
+    // third party (astromatch) can build a real customer record. Never returned
+    // on the public status endpoint — only when the caller is authenticated.
+    if (buyer) {
+      if (buyer.email) rec.email = buyer.email;
+      if (buyer.contact) rec.contact = buyer.contact;
+      if (buyer.name) rec.name = buyer.name;
+    }
+  }
   return rec;
 }
 
@@ -67,8 +77,9 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
 
   if (event.event === 'payment.captured' || event.event === 'order.paid') {
     const p = event.payload?.payment?.entity;
-    // ✅ Authoritative fulfilment — mark the order paid so /api/status reports it.
-    if (p?.order_id) markPaid(p.order_id, p.id);
+    // ✅ Authoritative fulfilment — mark the order paid so /api/status reports it,
+    // capturing the buyer's identity (email/contact) from the payment entity.
+    if (p?.order_id) markPaid(p.order_id, p.id, { email: p.email, contact: p.contact, name: p.notes?.name });
     console.log(`✅ ${event.event}: payment ${p?.id}, order ${p?.order_id}, ${p?.amount} ${p?.currency}`);
   }
   res.json({ ok: true });
@@ -139,7 +150,14 @@ app.post('/verify-payment', (req, res) => {
     .update(`${razorpay_order_id}|${razorpay_payment_id}`)
     .digest('hex');
   const verified = expected === razorpay_signature;
-  if (verified) markPaid(razorpay_order_id, razorpay_payment_id); // immediate; webhook re-confirms
+  if (verified) {
+    markPaid(razorpay_order_id, razorpay_payment_id); // immediate; webhook re-confirms
+    // Best-effort: fetch the payment to capture buyer identity now, in case the
+    // webhook is delayed. Never blocks or fails the verification response.
+    razorpay?.payments?.fetch(razorpay_payment_id)
+      .then((p) => markPaid(razorpay_order_id, razorpay_payment_id, { email: p?.email, contact: p?.contact, name: p?.notes?.name }))
+      .catch(() => {});
+  }
   res.status(verified ? 200 : 400).json({ verified });
 });
 
@@ -150,7 +168,11 @@ app.post('/verify-payment', (req, res) => {
  * `Authorization: Bearer <token>` (or ?token=<token>).
  * ------------------------------------------------------------------------- */
 app.get('/api/status', (req, res) => {
-  if (CARECOMPASS_VERIFY_TOKEN) {
+  // Buyer identity is PII, so it is returned ONLY to an authenticated caller
+  // (CARECOMPASS_VERIFY_TOKEN set here AND sent by the caller). Without the
+  // token the endpoint stays public and identity-free, exactly as before.
+  const authed = Boolean(CARECOMPASS_VERIFY_TOKEN);
+  if (authed) {
     const auth = req.headers.authorization || '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7) : req.query.token;
     if (token !== CARECOMPASS_VERIFY_TOKEN) return res.status(401).json({ error: 'unauthorized' });
@@ -170,6 +192,8 @@ app.get('/api/status', (req, res) => {
     order_id: rec.order_id,
     amount: rec.amount,
     currency: rec.currency,
+    // PII — authenticated callers only.
+    ...(authed ? { email: rec.email || null, contact: rec.contact || null, name: rec.name || null } : {}),
   });
 });
 
