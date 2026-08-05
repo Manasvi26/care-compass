@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import Razorpay from 'razorpay';
 import 'dotenv/config';
-import { recordOrder, markPaid, getByRef, seenEvent } from './store.js';
+import { recordOrder, markPaid, getByRef, seenEvent, recordEvent } from './store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -57,6 +57,9 @@ app.post('/webhook', express.raw({ type: '*/*' }), async (req, res) => {
 
   const event = JSON.parse(req.body.toString('utf8'));
   const eventId = req.headers['x-razorpay-event-id'];
+  // seenEvent is CHECK-ONLY: the id is recorded as handled (recordEvent) only
+  // AFTER fulfilment lands. Recording first would make every Razorpay retry of
+  // a failed delivery answer "deduped" and drop the payment permanently.
   if (await seenEvent(eventId)) return res.json({ ok: true, deduped: true });
 
   if (event.event === 'payment.captured' || event.event === 'order.paid') {
@@ -67,14 +70,23 @@ app.post('/webhook', express.raw({ type: '*/*' }), async (req, res) => {
     // restart (or a missed create-time DB write) the full order row — ref,
     // product, amount — is reconstructed here instead of being dropped.
     if (p?.order_id) {
-      await markPaid(p.order_id, p.id, {
+      const { persisted } = await markPaid(p.order_id, p.id, {
         email: p.email, contact: p.contact, name: p.notes?.name,
         ref: p.notes?.ref, product: p.notes?.product, client_reference_id: p.notes?.client_reference_id,
         amount: p.amount, currency: p.currency,
       });
+      // A configured DB that failed to persist → 500 WITHOUT recording the
+      // event, so Razorpay redelivers and the payment lands durably on a
+      // later attempt. (persisted === null = no DB configured: memory-only
+      // mode is as durable as this deploy gets — accept and record.)
+      if (persisted === false) {
+        console.error(`⚠️  webhook fulfilment not persisted for order ${p.order_id} — asking Razorpay to retry`);
+        return res.status(500).json({ ok: false, retry: true });
+      }
     }
     console.log(`✅ ${event.event}: payment ${p?.id}, order ${p?.order_id}, ${p?.amount} ${p?.currency}`);
   }
+  await recordEvent(eventId);
   res.json({ ok: true });
 });
 
@@ -167,11 +179,15 @@ app.get('/api/status', async (req, res) => {
   // Buyer identity is PII, so it is returned ONLY to an authenticated caller
   // (CARECOMPASS_VERIFY_TOKEN set here AND sent by the caller). Without the
   // token the endpoint stays public and identity-free, exactly as before.
-  const authed = Boolean(CARECOMPASS_VERIFY_TOKEN);
+  // The env var accepts a COMMA-SEPARATED list so each integrating site
+  // (astromatch, AnswerMonk) gets its own token — one site's leaked token can
+  // be rotated without breaking the others.
+  const validTokens = (CARECOMPASS_VERIFY_TOKEN || '').split(',').map((t) => t.trim()).filter(Boolean);
+  const authed = validTokens.length > 0;
   if (authed) {
     const auth = req.headers.authorization || '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7) : req.query.token;
-    if (token !== CARECOMPASS_VERIFY_TOKEN) return res.status(401).json({ error: 'unauthorized' });
+    if (!validTokens.includes(String(token))) return res.status(401).json({ error: 'unauthorized' });
   }
   const ref = String(req.query.ref || '');
   const rec = ref ? await getByRef(ref) : null;

@@ -120,6 +120,11 @@ export async function recordOrder(rec) {
  * path, the order fields recovered from the payment entity's notes, which
  * makes this a full UPSERT: an order unknown to this process (restart, missed
  * create-time write) is reconstructed rather than dropped.
+ *
+ * Returns { rec, persisted }: persisted is true when the DB write landed,
+ * false when a configured DB write FAILED (the webhook uses this to answer
+ * 500 so Razorpay redelivers), and null when no DB is configured (memory-only
+ * degraded mode — nothing more durable is possible, so callers accept it).
  */
 export async function markPaid(order_id, payment_id, details = {}) {
   let rec = ordersById.get(order_id);
@@ -144,7 +149,7 @@ export async function markPaid(order_id, payment_id, details = {}) {
   if (details.name) rec.name = details.name;
 
   const p = await db();
-  if (!p) return rec;
+  if (!p) return { rec, persisted: null };
   try {
     await p.query(
       `INSERT INTO orders (order_id, ref, product, client_reference_id, amount, currency, status, paid, payment_id, email, contact, name, paid_at)
@@ -164,45 +169,70 @@ export async function markPaid(order_id, payment_id, details = {}) {
       [order_id, rec.ref, rec.product, rec.client_reference_id, rec.amount, rec.currency,
        rec.payment_id, rec.email || null, rec.contact || null, rec.name || null],
     );
+    return { rec, persisted: true };
   } catch (e) {
     console.error('[store] markPaid persist failed (payment still marked in memory):', e.message);
+    return { rec, persisted: false };
   }
-  return rec;
 }
 
-/** Look an order up by third-party ref: cache first, then Postgres (rehydrates
- *  the cache so subsequent polls stay cheap). */
+/**
+ * Look an order up by third-party ref, PREFERRING a paid order. One ref can
+ * map to several orders (the checkout page re-POSTs /create-order on every
+ * reload), and only one of them ever gets paid — resolving "newest" would
+ * strand a paid ref behind a later unpaid reload forever. The cache keeps the
+ * newest order per ref, so a cached-but-unpaid record still falls through to
+ * the DB in case a sibling order for the same ref is the paid one.
+ */
 export async function getByRef(ref) {
   const cachedId = orderIdByRef.get(ref);
-  if (cachedId) return ordersById.get(cachedId) || null;
+  const cached = cachedId ? ordersById.get(cachedId) : null;
+  if (cached?.paid) return cached;
   const p = await db();
-  if (!p) return null;
+  if (!p) return cached || null;
   try {
     const { rows } = await p.query(
-      `SELECT * FROM orders WHERE ref = $1 ORDER BY created_at DESC LIMIT 1`, [ref],
+      `SELECT * FROM orders WHERE ref = $1
+       ORDER BY paid DESC, paid_at DESC NULLS LAST, created_at DESC LIMIT 1`, [ref],
     );
-    return rows.length ? cache(rowToRec(rows[0])) : null;
+    return rows.length ? cache(rowToRec(rows[0])) : cached || null;
   } catch (e) {
     console.error('[store] getByRef failed:', e.message);
-    return null;
+    return cached || null;
   }
 }
 
-/** Webhook idempotency: true when this event id was already handled. Durable
- *  when the DB is up (dedupe survives restarts); memory-only otherwise. */
+/**
+ * Webhook idempotency — CHECK ONLY, no side effects. The event id is recorded
+ * separately via recordEvent() AFTER fulfilment succeeds: recording before
+ * would make every Razorpay retry of a failed delivery answer "deduped" and
+ * drop the payment permanently.
+ */
 export async function seenEvent(eventId) {
   if (!eventId) return false;
   if (handledEvents.has(eventId)) return true;
-  handledEvents.add(eventId);
   const p = await db();
   if (!p) return false;
   try {
-    const { rowCount } = await p.query(
-      `INSERT INTO webhook_events (event_id) VALUES ($1) ON CONFLICT (event_id) DO NOTHING`, [eventId],
-    );
-    return rowCount === 0; // conflict → a previous (possibly pre-restart) delivery handled it
+    const { rows } = await p.query(`SELECT 1 FROM webhook_events WHERE event_id = $1`, [eventId]);
+    return rows.length > 0; // handled by a previous (possibly pre-restart) delivery
   } catch (e) {
     console.error('[store] seenEvent failed:', e.message);
     return false; // fail open: better a double markPaid (idempotent) than a dropped payment
+  }
+}
+
+/** Mark a webhook event handled — call ONLY after fulfilment succeeded. */
+export async function recordEvent(eventId) {
+  if (!eventId) return;
+  handledEvents.add(eventId);
+  const p = await db();
+  if (!p) return;
+  try {
+    await p.query(
+      `INSERT INTO webhook_events (event_id) VALUES ($1) ON CONFLICT (event_id) DO NOTHING`, [eventId],
+    );
+  } catch (e) {
+    console.error('[store] recordEvent failed:', e.message);
   }
 }
