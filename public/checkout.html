@@ -106,18 +106,41 @@
     const setStatus = (html, cls) => { $('status').innerHTML = html; $('status').className = 'status ' + (cls || ''); };
     const fmt = (minor, ccy) => (minor / 100).toLocaleString(undefined, { style: 'currency', currency: ccy });
 
-    // ---- Redirect / reference params passed by a third-party page (astromatch) ----
+    // ---- Redirect / reference params passed by a third-party page (astromatch, AnswerMonk) ----
     const q = new URLSearchParams(location.search);
     const RETURN_URL = q.get('return_url') || q.get('redirect_url') || q.get('redirect') || q.get('success_url') || '';
     const REF = q.get('ref') || q.get('client_reference_id') || '';
     const CLIENT_REF = q.get('client_reference_id') || '';
     const PRODUCT = q.get('product') || '';
     const TITLE = q.get('title') || '';
+    // Optional brand param (e.g. &brand=AnswerMonk): a third-party product sells
+    // under its own name while DREAMPORT stays the disclosed merchant of record —
+    // the Paddle/Gumroad model. Rendered as PLAIN TEXT only (textContent), so the
+    // param can't inject markup. Without it the page is byte-for-byte the
+    // CareCompass checkout it always was.
+    const BRAND = (q.get('brand') || '').slice(0, 40);
     const humanize = (s) => s.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
     const ITEM_NAME = TITLE || (PRODUCT ? humanize(PRODUCT) : 'Care Tour Planning Course');
     // Only redirect to http(s) or same-site relative URLs — never javascript:/data: etc.
     const SAFE_RETURN = /^https?:\/\//i.test(RETURN_URL) || /^\/[^/]/.test(RETURN_URL);
     if (PRODUCT || TITLE) { $('item-name').textContent = ITEM_NAME; $('item-desc').textContent = 'Digital purchase'; }
+    if (BRAND) {
+      document.title = BRAND + ' — Secure checkout';
+      const brandEl = document.querySelector('.brand');
+      if (brandEl) { brandEl.textContent = BRAND; brandEl.removeAttribute('href'); }
+      // The course nav links make no sense for a third-party purchase.
+      const nav = document.querySelector('.nav');
+      if (nav) nav.style.display = 'none';
+      const entity = document.querySelector('.site-footer .entity');
+      if (entity) {
+        entity.textContent = '';
+        const strong = document.createElement('strong');
+        strong.textContent = 'DREAMPORT TECHNOLOGY PRIVATE LIMITED';
+        entity.appendChild(strong);
+        entity.appendChild(document.createElement('br'));
+        entity.appendChild(document.createTextNode('Payment for ' + BRAND + ' is processed by DREAMPORT TECHNOLOGY PRIVATE LIMITED.'));
+      }
+    }
 
     function goBack(status, paymentId) {
       if (!RETURN_URL || !SAFE_RETURN) return false;
@@ -163,9 +186,12 @@
         const rzp = new Razorpay({
           key: order.key_id,
           order_id: order.id,
-          name: 'CareCompass',
+          name: BRAND || 'CareCompass',
           description: ITEM_NAME,
-          prefill: { email: 'buyer@example.com', contact: '9123456789' },
+          // No prefill: Razorpay collects the buyer's REAL email and phone.
+          // The old placeholder prefill (buyer@example.com / 9123456789) meant
+          // every payment record carried junk identity — no receipts, no
+          // support lookups, nothing for the purchase ledger.
           theme: { color: '#0d9488' },
           // Hide everything EXCEPT card so the checkout isn't wrapped in a
           // collapsible "Cards" block. Apple Pay rides on the card rail and then

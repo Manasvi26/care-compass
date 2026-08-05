@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import Razorpay from 'razorpay';
 import 'dotenv/config';
+import { recordOrder, markPaid, getByRef, seenEvent } from './store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -22,34 +23,19 @@ const configured = Boolean(RZP_KEY_ID && RZP_KEY_SECRET);
 if (!configured) {
   console.warn('⚠️  RZP_KEY_ID / RZP_KEY_SECRET not set — the server still boots, but /create-order returns 503 until you add them (.env or Railway Variables).');
 }
+if (!RZP_WEBHOOK_SECRET) {
+  console.warn('⚠️  RZP_WEBHOOK_SECRET not set — /webhook returns 503, so a buyer who closes the tab after paying is CHARGED BUT NEVER MARKED PAID. Set it and register the webhook in the Razorpay dashboard.');
+}
 
 // Built lazily so a missing key never crashes boot (the SDK throws on construction).
 const razorpay = configured ? new Razorpay({ key_id: RZP_KEY_ID, key_secret: RZP_KEY_SECRET }) : null;
 
-// In-memory payment store so a third-party site (e.g. astromatch) can verify a
-// payment by its `ref`. NOTE: resets on restart and is NOT multi-instance safe —
-// use a DB/Redis in production. Keyed by Razorpay order id, indexed by ref.
-const ordersById = new Map();   // order_id -> record
-const orderIdByRef = new Map(); // ref      -> order_id (latest)
-function recordOrder(rec) {
-  ordersById.set(rec.order_id, rec);
-  if (rec.ref) orderIdByRef.set(rec.ref, rec.order_id);
-}
-function markPaid(order_id, payment_id, buyer) {
-  const rec = ordersById.get(order_id);
-  if (rec) {
-    rec.paid = true; rec.status = 'paid'; rec.payment_id = payment_id || rec.payment_id;
-    // Buyer identity from the Razorpay payment entity, when present. Stored so a
-    // third party (astromatch) can build a real customer record. Never returned
-    // on the public status endpoint — only when the caller is authenticated.
-    if (buyer) {
-      if (buyer.email) rec.email = buyer.email;
-      if (buyer.contact) rec.contact = buyer.contact;
-      if (buyer.name) rec.name = buyer.name;
-    }
-  }
-  return rec;
-}
+// Order persistence lives in store.js: Postgres when DATABASE_URL is set
+// (orders and webhook dedupe survive restarts/redeploys), with the original
+// in-memory Maps kept as write-through cache and degraded mode. Buyer identity
+// from the Razorpay payment entity is stored so a third-party site
+// (astromatch, AnswerMonk) can build a real customer record; it is never
+// returned on the public status endpoint — only to an authenticated caller.
 
 const app = express();
 
@@ -60,8 +46,7 @@ const app = express();
  * Set RZP_WEBHOOK_SECRET to the secret you choose when creating the webhook in
  * Razorpay Dashboard → Settings → Webhooks (events: payment.captured, order.paid).
  * ------------------------------------------------------------------------- */
-const handledEvents = new Set(); // idempotency — use a DB/Redis in production
-app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
+app.post('/webhook', express.raw({ type: '*/*' }), async (req, res) => {
   if (!RZP_WEBHOOK_SECRET) return res.status(503).send('webhook secret not configured');
 
   const signature = req.headers['x-razorpay-signature'] || '';
@@ -72,14 +57,22 @@ app.post('/webhook', express.raw({ type: '*/*' }), (req, res) => {
 
   const event = JSON.parse(req.body.toString('utf8'));
   const eventId = req.headers['x-razorpay-event-id'];
-  if (eventId && handledEvents.has(eventId)) return res.json({ ok: true, deduped: true });
-  if (eventId) handledEvents.add(eventId);
+  if (await seenEvent(eventId)) return res.json({ ok: true, deduped: true });
 
   if (event.event === 'payment.captured' || event.event === 'order.paid') {
     const p = event.payload?.payment?.entity;
-    // ✅ Authoritative fulfilment — mark the order paid so /api/status reports it,
-    // capturing the buyer's identity (email/contact) from the payment entity.
-    if (p?.order_id) markPaid(p.order_id, p.id, { email: p.email, contact: p.contact, name: p.notes?.name });
+    // ✅ Authoritative fulfilment — mark the order paid so /api/status reports
+    // it, capturing buyer identity (email/contact) from the payment entity.
+    // The entity also echoes the order NOTES set at /create-order, so after a
+    // restart (or a missed create-time DB write) the full order row — ref,
+    // product, amount — is reconstructed here instead of being dropped.
+    if (p?.order_id) {
+      await markPaid(p.order_id, p.id, {
+        email: p.email, contact: p.contact, name: p.notes?.name,
+        ref: p.notes?.ref, product: p.notes?.product, client_reference_id: p.notes?.client_reference_id,
+        amount: p.amount, currency: p.currency,
+      });
+    }
     console.log(`✅ ${event.event}: payment ${p?.id}, order ${p?.order_id}, ${p?.amount} ${p?.currency}`);
   }
   res.json({ ok: true });
@@ -113,7 +106,10 @@ app.post('/create-order', async (req, res) => {
   if (!razorpay) {
     return res.status(503).json({ error: 'Razorpay keys not configured on the server' });
   }
-  // A third-party site (astromatch) can pass these so the payment can be looked up later.
+  // A third-party site (astromatch, AnswerMonk) can pass these so the payment
+  // can be looked up later. They also ride on the Razorpay order NOTES, which
+  // the payment entity echoes back to the webhook — that echo is what lets the
+  // store reconstruct an order after a restart.
   const ref = String(req.body?.ref || '');
   const product = String(req.body?.product || '');
   const client_reference_id = String(req.body?.client_reference_id || '');
@@ -124,7 +120,7 @@ app.post('/create-order', async (req, res) => {
       receipt: `cc_${Date.now()}`,
       notes: { ref, product, client_reference_id },
     });
-    recordOrder({ order_id: order.id, ref, product, client_reference_id, amount: order.amount, currency: order.currency, paid: false, status: 'created', payment_id: null });
+    await recordOrder({ order_id: order.id, ref, product, client_reference_id, amount: order.amount, currency: order.currency, paid: false, status: 'created', payment_id: null });
     // Hand the public key_id to the client so it isn't hard-coded in the page.
     res.json({ id: order.id, amount: order.amount, currency: order.currency, key_id: RZP_KEY_ID });
   } catch (err) {
@@ -137,7 +133,7 @@ app.post('/create-order', async (req, res) => {
  * 3) Verify the payment signature after Apple Pay succeeds.
  *    HMAC-SHA256 of "order_id|payment_id" with your key_secret.
  * ------------------------------------------------------------------------- */
-app.post('/verify-payment', (req, res) => {
+app.post('/verify-payment', async (req, res) => {
   const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
   if (!configured) {
     return res.status(503).json({ verified: false, error: 'Razorpay keys not configured on the server' });
@@ -151,7 +147,7 @@ app.post('/verify-payment', (req, res) => {
     .digest('hex');
   const verified = expected === razorpay_signature;
   if (verified) {
-    markPaid(razorpay_order_id, razorpay_payment_id); // immediate; webhook re-confirms
+    await markPaid(razorpay_order_id, razorpay_payment_id); // immediate; webhook re-confirms
     // Best-effort: fetch the payment to capture buyer identity now, in case the
     // webhook is delayed. Never blocks or fails the verification response.
     razorpay?.payments?.fetch(razorpay_payment_id)
@@ -162,12 +158,12 @@ app.post('/verify-payment', (req, res) => {
 });
 
 /* ---------------------------------------------------------------------------
- * Payment status by ref — a third-party site (astromatch) points its
- * CARECOMPASS_VERIFY_URL here and reads `paid` to grant entitlement.
+ * Payment status by ref — a third-party site (astromatch, AnswerMonk) points
+ * its verify URL here and reads `paid` to grant entitlement.
  * Optional bearer auth: set CARECOMPASS_VERIFY_TOKEN and send it as
  * `Authorization: Bearer <token>` (or ?token=<token>).
  * ------------------------------------------------------------------------- */
-app.get('/api/status', (req, res) => {
+app.get('/api/status', async (req, res) => {
   // Buyer identity is PII, so it is returned ONLY to an authenticated caller
   // (CARECOMPASS_VERIFY_TOKEN set here AND sent by the caller). Without the
   // token the endpoint stays public and identity-free, exactly as before.
@@ -178,8 +174,7 @@ app.get('/api/status', (req, res) => {
     if (token !== CARECOMPASS_VERIFY_TOKEN) return res.status(401).json({ error: 'unauthorized' });
   }
   const ref = String(req.query.ref || '');
-  const orderId = orderIdByRef.get(ref);
-  const rec = orderId ? ordersById.get(orderId) : null;
+  const rec = ref ? await getByRef(ref) : null;
   if (!rec) return res.json({ found: false, paid: false, ref });
   res.json({
     found: true,
