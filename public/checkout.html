@@ -126,8 +126,29 @@
     if (PRODUCT || TITLE) { $('item-name').textContent = ITEM_NAME; $('item-desc').textContent = 'Digital purchase'; }
     if (BRAND) {
       document.title = BRAND + ' — Secure checkout';
+      // "AnswerMonk by CareCompass" — the product leads, the merchant is
+      // named right beside it (the reassurance a buyer needs when the payment
+      // page carries a different name than the site they came from).
+      // textContent only — the brand param can never inject markup.
       const brandEl = document.querySelector('.brand');
-      if (brandEl) { brandEl.textContent = BRAND; brandEl.removeAttribute('href'); }
+      if (brandEl) {
+        brandEl.textContent = '';
+        brandEl.removeAttribute('href');
+        brandEl.style.display = 'inline-flex';
+        brandEl.style.alignItems = 'baseline';
+        brandEl.style.gap = '7px';
+        const name = document.createElement('span');
+        name.textContent = BRAND;
+        const by = document.createElement('span');
+        by.textContent = 'by CareCompass';
+        by.style.fontSize = '12.5px';
+        by.style.fontWeight = '500';
+        by.style.letterSpacing = '0';
+        by.style.color = 'var(--muted)';
+        by.style.whiteSpace = 'nowrap';
+        brandEl.appendChild(name);
+        brandEl.appendChild(by);
+      }
       // The course nav links make no sense for a third-party purchase.
       const nav = document.querySelector('.nav');
       if (nav) nav.style.display = 'none';
