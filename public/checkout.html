@@ -209,10 +209,20 @@
           order_id: order.id,
           name: BRAND || 'CareCompass',
           description: ITEM_NAME,
-          // No prefill: Razorpay collects the buyer's REAL email and phone.
-          // The old placeholder prefill (buyer@example.com / 9123456789) meant
-          // every payment record carried junk identity — no receipts, no
-          // support lookups, nothing for the purchase ledger.
+          // Prefill RESTORED (2026-08-06, owner decision): without it Razorpay
+          // shows its own contact screen before the payment methods, which
+          // costs a step. With it, the first screen is the payment methods —
+          // Apple Pay included — so an eligible Safari buyer is one tap away.
+          //
+          // These are placeholders, NOT the buyer's identity. For Apple Pay the
+          // buyer's real details come from Apple via the payment entity, so the
+          // placeholders should never reach the ledger on that path; for a
+          // typed card payment the buyer edits them on the Razorpay screen.
+          // OPEN QUESTION being answered empirically: check `email` on the next
+          // real Apple Pay payment in the purchases ledger — if it is the
+          // placeholder rather than the buyer's Apple ID, identity has to come
+          // from somewhere else (collect it app-side before redirecting).
+          prefill: { email: 'buyer@example.com', contact: '9123456789' },
           theme: { color: '#0d9488' },
           // Hide everything EXCEPT card so the checkout isn't wrapped in a
           // collapsible "Cards" block. Apple Pay rides on the card rail and then
