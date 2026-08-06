@@ -17,7 +17,24 @@ const {
   PORT = 3000,
   CURRENCY = 'USD', // MUST be non-INR — INR hides Apple Pay
   AMOUNT = '200',   // smallest currency unit; 200 = $2.00
+  PRICE_TABLE = '', // optional per-product prices, JSON: {"answermonk_report":900,"monthly_pass":1900}
 } = process.env;
+
+// Per-product pricing (2026-08-06): a product key present in PRICE_TABLE
+// charges that amount; anything else (including astromatch, which predates
+// this) keeps the global AMOUNT — fully backward compatible. Prices are
+// resolved SERVER-side only; the client never names an amount.
+let priceTable = {};
+try {
+  priceTable = PRICE_TABLE ? JSON.parse(PRICE_TABLE) : {};
+  for (const [k, v] of Object.entries(priceTable)) {
+    if (!Number.isInteger(v) || v <= 0) { delete priceTable[k]; console.warn(`⚠️  PRICE_TABLE: dropped invalid price for "${k}"`); }
+  }
+} catch {
+  console.warn('⚠️  PRICE_TABLE is not valid JSON — ignoring it; every product charges AMOUNT.');
+  priceTable = {};
+}
+const amountFor = (product) => priceTable[product] ?? Number(AMOUNT);
 
 const configured = Boolean(RZP_KEY_ID && RZP_KEY_SECRET);
 if (!configured) {
@@ -127,7 +144,7 @@ app.post('/create-order', async (req, res) => {
   const client_reference_id = String(req.body?.client_reference_id || '');
   try {
     const order = await razorpay.orders.create({
-      amount: Number(AMOUNT),
+      amount: amountFor(product),
       currency: CURRENCY,
       receipt: `cc_${Date.now()}`,
       notes: { ref, product, client_reference_id },
@@ -209,8 +226,12 @@ app.get('/api/status', async (req, res) => {
 });
 
 // Public pricing — single source of truth so the landing page and the actual
-// charge can never drift apart (both read from AMOUNT).
-app.get('/price', (_req, res) => res.json({ amount: Number(AMOUNT), currency: CURRENCY }));
+// charge can never drift apart (both read the same table). ?product= returns
+// that product's price; without it, the global AMOUNT (legacy behavior).
+app.get('/price', (req, res) => {
+  const product = String(req.query.product || '');
+  res.json({ amount: product ? amountFor(product) : Number(AMOUNT), currency: CURRENCY, product: product || null });
+});
 
 app.get('/healthz', (_req, res) => res.json({ ok: true }));
 
