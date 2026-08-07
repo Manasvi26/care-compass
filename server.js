@@ -64,25 +64,34 @@ const app = express();
  * Razorpay Dashboard → Settings → Webhooks (events: payment.captured, order.paid).
  * ------------------------------------------------------------------------- */
 app.post('/webhook', express.raw({ type: '*/*' }), async (req, res) => {
-  if (!RZP_WEBHOOK_SECRET) return res.status(503).send('webhook secret not configured');
-
-  const signature = req.headers['x-razorpay-signature'] || '';
-  const expected = crypto.createHmac('sha256', RZP_WEBHOOK_SECRET).update(req.body).digest('hex');
-  const valid = signature.length === expected.length &&
-    crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
-  if (!valid) return res.status(400).send('invalid signature');
-
-  // EVERYTHING past the signature check runs inside try/catch. This handler is
-  // async, and Express 4 does NOT catch a rejected promise from an async
-  // handler — it becomes an unhandled rejection, which on Node >=15 terminates
-  // the process. Verified: a signed request with a malformed JSON body killed
-  // the whole service (taking astro-love's checkout down with it) before this
-  // guard existed. Never let one bad payload end the process.
-  let event;
-  let eventId;
+  // THE ENTIRE HANDLER IS INSIDE try/catch — including the signature check.
+  //
+  // This is an async handler, and Express 4 does not catch a rejected promise
+  // from one: it becomes an unhandled rejection, which on Node >=15 terminates
+  // the process. On this shared service that takes astro-love's checkout down
+  // too, and Railway stops restarting after 3 crashes.
+  //
+  // Guarding only the part AFTER the signature check was not enough — verified
+  // by test: an UNAUTHENTICATED POST with no body at all killed the service,
+  // because express.raw leaves req.body undefined and .update(undefined)
+  // throws before any signature is even computed. Nothing before the catch.
   try {
-    event = JSON.parse(req.body.toString('utf8'));
-    eventId = req.headers['x-razorpay-event-id'];
+    if (!RZP_WEBHOOK_SECRET) return res.status(503).send('webhook secret not configured');
+
+    // A missing/empty body can never be a valid Razorpay delivery; reject it
+    // before it reaches the HMAC.
+    const raw = Buffer.isBuffer(req.body) ? req.body : null;
+    if (!raw || raw.length === 0) return res.status(400).send('empty body');
+
+    const signature = req.headers['x-razorpay-signature'] || '';
+    const expected = crypto.createHmac('sha256', RZP_WEBHOOK_SECRET).update(raw).digest('hex');
+    const valid = typeof signature === 'string' &&
+      signature.length === expected.length &&
+      crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+    if (!valid) return res.status(400).send('invalid signature');
+
+    const event = JSON.parse(raw.toString('utf8'));
+    const eventId = req.headers['x-razorpay-event-id'];
   // seenEvent is CHECK-ONLY: the id is recorded as handled (recordEvent) only
   // AFTER fulfilment lands. Recording first would make every Razorpay retry of
   // a failed delivery answer "deduped" and drop the payment permanently.
