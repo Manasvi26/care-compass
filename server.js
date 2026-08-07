@@ -72,14 +72,23 @@ app.post('/webhook', express.raw({ type: '*/*' }), async (req, res) => {
     crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
   if (!valid) return res.status(400).send('invalid signature');
 
-  const event = JSON.parse(req.body.toString('utf8'));
-  const eventId = req.headers['x-razorpay-event-id'];
+  // EVERYTHING past the signature check runs inside try/catch. This handler is
+  // async, and Express 4 does NOT catch a rejected promise from an async
+  // handler — it becomes an unhandled rejection, which on Node >=15 terminates
+  // the process. Verified: a signed request with a malformed JSON body killed
+  // the whole service (taking astro-love's checkout down with it) before this
+  // guard existed. Never let one bad payload end the process.
+  let event;
+  let eventId;
+  try {
+    event = JSON.parse(req.body.toString('utf8'));
+    eventId = req.headers['x-razorpay-event-id'];
   // seenEvent is CHECK-ONLY: the id is recorded as handled (recordEvent) only
   // AFTER fulfilment lands. Recording first would make every Razorpay retry of
   // a failed delivery answer "deduped" and drop the payment permanently.
-  if (await seenEvent(eventId)) return res.json({ ok: true, deduped: true });
+    if (await seenEvent(eventId)) return res.json({ ok: true, deduped: true });
 
-  if (event.event === 'payment.captured' || event.event === 'order.paid') {
+    if (event.event === 'payment.captured' || event.event === 'order.paid') {
     const p = event.payload?.payment?.entity;
     // ✅ Authoritative fulfilment — mark the order paid so /api/status reports
     // it, capturing buyer identity (email/contact) from the payment entity.
@@ -101,10 +110,18 @@ app.post('/webhook', express.raw({ type: '*/*' }), async (req, res) => {
         return res.status(500).json({ ok: false, retry: true });
       }
     }
-    console.log(`✅ ${event.event}: payment ${p?.id}, order ${p?.order_id}, ${p?.amount} ${p?.currency}`);
+      console.log(`✅ ${event.event}: payment ${p?.id}, order ${p?.order_id}, ${p?.amount} ${p?.currency}`);
+    }
+    await recordEvent(eventId);
+    res.json({ ok: true });
+  } catch (err) {
+    // 500 WITHOUT recording the event id, so Razorpay redelivers and the
+    // payment still lands. A malformed body will fail identically on retry and
+    // simply be dropped after Razorpay gives up — which is correct, and vastly
+    // better than taking the service down.
+    console.error('[webhook] handler error:', err?.message || err);
+    if (!res.headersSent) res.status(500).json({ ok: false, error: 'handler error' });
   }
-  await recordEvent(eventId);
-  res.json({ ok: true });
 });
 
 app.use(express.json());
