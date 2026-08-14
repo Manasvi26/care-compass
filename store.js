@@ -55,6 +55,12 @@ CREATE TABLE IF NOT EXISTS webhook_events (
   event_id    text PRIMARY KEY,
   received_at timestamptz NOT NULL DEFAULT now()
 );
+-- 2026-08: payment method visibility (UPI vs card was indistinguishable in the
+-- ledger). CREATE TABLE IF NOT EXISTS silently no-ops on the existing prod
+-- table, so new columns must ride an idempotent ALTER here — there is no
+-- migration runner in this service.
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS method text;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS vpa    text;
 `;
 
 let schemaReady = null;
@@ -94,6 +100,8 @@ const rowToRec = (r) => r && ({
   email: r.email,
   contact: r.contact,
   name: r.name,
+  method: r.method,
+  vpa: r.vpa,
 });
 
 /** Record a freshly created order. Memory first (never fails), DB best-effort. */
@@ -147,13 +155,18 @@ export async function markPaid(order_id, payment_id, details = {}) {
   if (details.email) rec.email = details.email;
   if (details.contact) rec.contact = details.contact;
   if (details.name) rec.name = details.name;
+  // Method/vpa come from the payment entity only. Incoming wins (like the
+  // identity fields): on a retried payment the CAPTURED attempt's method is
+  // the one that matters, and it is the last to arrive.
+  if (details.method) rec.method = details.method;
+  if (details.vpa) rec.vpa = details.vpa;
 
   const p = await db();
   if (!p) return { rec, persisted: null };
   try {
     await p.query(
-      `INSERT INTO orders (order_id, ref, product, client_reference_id, amount, currency, status, paid, payment_id, email, contact, name, paid_at)
-       VALUES ($1,$2,$3,$4,$5,$6,'paid',true,$7,$8,$9,$10,now())
+      `INSERT INTO orders (order_id, ref, product, client_reference_id, amount, currency, status, paid, payment_id, email, contact, name, method, vpa, paid_at)
+       VALUES ($1,$2,$3,$4,$5,$6,'paid',true,$7,$8,$9,$10,$11,$12,now())
        ON CONFLICT (order_id) DO UPDATE SET
          status     = 'paid',
          paid       = true,
@@ -165,9 +178,12 @@ export async function markPaid(order_id, payment_id, details = {}) {
          email      = COALESCE(EXCLUDED.email, orders.email),
          contact    = COALESCE(EXCLUDED.contact, orders.contact),
          name       = COALESCE(EXCLUDED.name, orders.name),
+         method     = COALESCE(EXCLUDED.method, orders.method),
+         vpa        = COALESCE(EXCLUDED.vpa, orders.vpa),
          paid_at    = COALESCE(orders.paid_at, now())`,
       [order_id, rec.ref, rec.product, rec.client_reference_id, rec.amount, rec.currency,
-       rec.payment_id, rec.email || null, rec.contact || null, rec.name || null],
+       rec.payment_id, rec.email || null, rec.contact || null, rec.name || null,
+       rec.method || null, rec.vpa || null],
     );
     return { rec, persisted: true };
   } catch (e) {

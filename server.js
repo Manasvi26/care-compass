@@ -20,21 +20,61 @@ const {
   PRICE_TABLE = '', // optional per-product prices, JSON: {"answermonk_report":900,"monthly_pass":1900}
 } = process.env;
 
-// Per-product pricing (2026-08-06): a product key present in PRICE_TABLE
-// charges that amount; anything else (including astromatch, which predates
-// this) keeps the global AMOUNT — fully backward compatible. Prices are
-// resolved SERVER-side only; the client never names an amount.
-let priceTable = {};
+// Per-product pricing (2026-08-06), per-CURRENCY since 2026-08 (multi-currency):
+// a PRICE_TABLE value is either
+//   - an integer (legacy): that price, in the global CURRENCY only, or
+//   - a {CCY: integer} map: one price per presentment currency, e.g.
+//     {"answermonk_report":{"USD":150,"INR":19900},"monthly_pass":{"USD":250,"INR":29900}}
+// Anything else (including astromatch, which predates all of this) keeps the
+// global AMOUNT in the global CURRENCY — fully backward compatible. Prices are
+// resolved SERVER-side only; the client never names an amount, and an
+// unsupported (product, currency) pair is REFUSED rather than silently
+// falling back to a price in a different currency.
+//
+// Object.create(null) + Object.hasOwn everywhere: a caller-supplied product
+// key like "toString" must never reach Object.prototype (it used to make
+// amountFor return a function, failing the Razorpay order with a 500).
+const CCY_RE = /^[A-Za-z]{3}$/;
+let priceTable = Object.create(null);
 try {
-  priceTable = PRICE_TABLE ? JSON.parse(PRICE_TABLE) : {};
-  for (const [k, v] of Object.entries(priceTable)) {
-    if (!Number.isInteger(v) || v <= 0) { delete priceTable[k]; console.warn(`⚠️  PRICE_TABLE: dropped invalid price for "${k}"`); }
+  const parsed = PRICE_TABLE ? JSON.parse(PRICE_TABLE) : {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (Number.isInteger(v) && v > 0) { priceTable[k] = v; continue; }
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const map = Object.create(null);
+      for (const [ccy, amt] of Object.entries(v)) {
+        if (CCY_RE.test(ccy) && Number.isInteger(amt) && amt > 0) map[ccy.toUpperCase()] = amt;
+        else console.warn(`⚠️  PRICE_TABLE: dropped invalid entry "${k}"."${ccy}"`);
+      }
+      if (Object.keys(map).length > 0) { priceTable[k] = map; continue; }
+    }
+    console.warn(`⚠️  PRICE_TABLE: dropped invalid price for "${k}"`);
   }
 } catch {
   console.warn('⚠️  PRICE_TABLE is not valid JSON — ignoring it; every product charges AMOUNT.');
-  priceTable = {};
+  priceTable = Object.create(null);
 }
-const amountFor = (product) => priceTable[product] ?? Number(AMOUNT);
+
+/**
+ * Resolve the (amount, currency) a product sells for in the requested
+ * presentment currency. `currency` empty/undefined means "the global default".
+ * Returns { amount, currency } or null when the pair is unsupported —
+ * callers must refuse, never fall back to a different currency's price.
+ */
+function resolvePrice(product, currency) {
+  const want = currency ? String(currency).toUpperCase() : CURRENCY;
+  if (!CCY_RE.test(want)) return null;
+  const entry = Object.hasOwn(priceTable, product) ? priceTable[product] : undefined;
+  if (entry === undefined) {
+    // No per-product price: the global AMOUNT exists only in the global CURRENCY.
+    return want === CURRENCY ? { amount: Number(AMOUNT), currency: CURRENCY } : null;
+  }
+  if (Number.isInteger(entry)) {
+    // Legacy flat price: defined in the global CURRENCY only.
+    return want === CURRENCY ? { amount: entry, currency: CURRENCY } : null;
+  }
+  return Object.hasOwn(entry, want) ? { amount: entry[want], currency: want } : null;
+}
 
 const configured = Boolean(RZP_KEY_ID && RZP_KEY_SECRET);
 if (!configured) {
@@ -109,6 +149,11 @@ app.post('/webhook', express.raw({ type: '*/*' }), async (req, res) => {
         email: p.email, contact: p.contact, name: p.notes?.name,
         ref: p.notes?.ref, product: p.notes?.product, client_reference_id: p.notes?.client_reference_id,
         amount: p.amount, currency: p.currency,
+        // Which rail actually carried the money (card / upi / …) — without
+        // this, UPI and card sales are indistinguishable in the ledger. The
+        // vpa can legitimately be absent even on UPI (documented Razorpay
+        // behaviour) — never require it.
+        method: p.method, vpa: p.vpa,
       });
       // A configured DB that failed to persist → 500 WITHOUT recording the
       // event, so Razorpay redelivers and the payment lands durably on a
@@ -168,10 +213,20 @@ app.post('/create-order', async (req, res) => {
   const ref = String(req.body?.ref || '');
   const product = String(req.body?.product || '');
   const client_reference_id = String(req.body?.client_reference_id || '');
+  // Presentment currency (multi-currency, 2026-08). Optional: absent means the
+  // global CURRENCY, so astro-love's checkout is byte-for-byte unchanged. The
+  // currency DECIDES the payment methods Razorpay renders: INR ⇒ UPI +
+  // domestic rails, non-INR ⇒ international cards + Apple Pay. The amount for
+  // the pair is resolved server-side; an unsupported pair is refused.
+  const currency = String(req.body?.currency || '');
+  const price = resolvePrice(product, currency);
+  if (!price) {
+    return res.status(400).json({ error: `unsupported currency for product` });
+  }
   try {
     const order = await razorpay.orders.create({
-      amount: amountFor(product),
-      currency: CURRENCY,
+      amount: price.amount,
+      currency: price.currency,
       receipt: `cc_${Date.now()}`,
       notes: { ref, product, client_reference_id },
     });
@@ -206,7 +261,10 @@ app.post('/verify-payment', async (req, res) => {
     // Best-effort: fetch the payment to capture buyer identity now, in case the
     // webhook is delayed. Never blocks or fails the verification response.
     razorpay?.payments?.fetch(razorpay_payment_id)
-      .then((p) => markPaid(razorpay_order_id, razorpay_payment_id, { email: p?.email, contact: p?.contact, name: p?.notes?.name }))
+      .then((p) => markPaid(razorpay_order_id, razorpay_payment_id, {
+        email: p?.email, contact: p?.contact, name: p?.notes?.name,
+        method: p?.method, vpa: p?.vpa,
+      }))
       .catch(() => {});
   }
   res.status(verified ? 200 : 400).json({ verified });
@@ -246,17 +304,24 @@ app.get('/api/status', async (req, res) => {
     order_id: rec.order_id,
     amount: rec.amount,
     currency: rec.currency,
+    method: rec.method || null,
     // PII — authenticated callers only.
     ...(authed ? { email: rec.email || null, contact: rec.contact || null, name: rec.name || null } : {}),
   });
 });
 
-// Public pricing — single source of truth so the landing page and the actual
-// charge can never drift apart (both read the same table). ?product= returns
-// that product's price; without it, the global AMOUNT (legacy behavior).
+// Public pricing — single source of truth so the landing page (and each
+// integrating site's price-drift health check) and the actual charge can
+// never drift apart: /create-order resolves from the SAME table. ?product=
+// returns that product's price; ?currency= asks for a specific presentment
+// currency (absent = the global CURRENCY — legacy behavior, unchanged shape).
+// An unsupported (product, currency) pair is a 400, mirroring /create-order.
 app.get('/price', (req, res) => {
   const product = String(req.query.product || '');
-  res.json({ amount: product ? amountFor(product) : Number(AMOUNT), currency: CURRENCY, product: product || null });
+  const currency = String(req.query.currency || '');
+  const price = resolvePrice(product, currency);
+  if (!price) return res.status(400).json({ error: 'unsupported currency for product' });
+  res.json({ amount: price.amount, currency: price.currency, product: product || null });
 });
 
 app.get('/healthz', (_req, res) => res.json({ ok: true }));
@@ -266,6 +331,14 @@ app.get('/healthz', (_req, res) => res.json({ ok: true }));
  * ------------------------------------------------------------------------- */
 app.use(express.static(path.join(__dirname, 'public')));
 
+// Minor units per major unit, per ISO 4217: most currencies are ×100, but
+// JPY-style currencies are ×1 and KWD-style are ×1000. A hardcoded /100 is a
+// latent 100× display error the moment a zero-decimal currency enters the
+// price table.
+const ZERO_DECIMAL = new Set(['BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF']);
+const THREE_DECIMAL = new Set(['BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND']);
+const minorPerMajor = (ccy) => (ZERO_DECIMAL.has(ccy) ? 1 : THREE_DECIMAL.has(ccy) ? 1000 : 100);
+
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`▶ CareCompass Apple Pay running on :${PORT}  (${CURRENCY} ${Number(AMOUNT) / 100})`);
+  console.log(`▶ CareCompass Pay running on :${PORT}  (default ${CURRENCY} ${Number(AMOUNT) / minorPerMajor(CURRENCY)})`);
 });

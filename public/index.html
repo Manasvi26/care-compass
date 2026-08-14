@@ -106,9 +106,12 @@
 
   <script>
     // Keep the displayed price in sync with the actual charge (server AMOUNT).
+    // Minor units are per-currency (×100 for most, ×1 JPY-style, ×1000 KWD-style).
     fetch('/price').then((r) => r.json()).then(({ amount, currency }) => {
+      const per = ['BIF','CLP','DJF','GNF','ISK','JPY','KMF','KRW','MGA','PYG','RWF','UGX','VND','VUV','XAF','XOF','XPF'].includes(currency) ? 1
+        : ['BHD','IQD','JOD','KWD','LYD','OMR','TND'].includes(currency) ? 1000 : 100;
       document.getElementById('price-amount').textContent =
-        (amount / 100).toLocaleString(undefined, { style: 'currency', currency });
+        (amount / per).toLocaleString(undefined, { style: 'currency', currency });
     }).catch(() => {});
   </script>
 </body>

@@ -104,7 +104,12 @@
     const $ = (id) => document.getElementById(id);
     const log = (m) => { $('log').textContent += m + '\n'; };
     const setStatus = (html, cls) => { $('status').innerHTML = html; $('status').className = 'status ' + (cls || ''); };
-    const fmt = (minor, ccy) => (minor / 100).toLocaleString(undefined, { style: 'currency', currency: ccy });
+    // Minor units per major unit (ISO 4217): most currencies ×100, JPY-style
+    // ×1, KWD-style ×1000. A bare /100 shows a 100× wrong price for JPY.
+    const ZERO_DEC = ['BIF','CLP','DJF','GNF','ISK','JPY','KMF','KRW','MGA','PYG','RWF','UGX','VND','VUV','XAF','XOF','XPF'];
+    const THREE_DEC = ['BHD','IQD','JOD','KWD','LYD','OMR','TND'];
+    const minorPer = (ccy) => ZERO_DEC.includes(ccy) ? 1 : THREE_DEC.includes(ccy) ? 1000 : 100;
+    const fmt = (minor, ccy) => (minor / minorPer(ccy)).toLocaleString(ccy === 'INR' ? 'en-IN' : undefined, { style: 'currency', currency: ccy });
 
     // ---- Redirect / reference params passed by a third-party page (astromatch, AnswerMonk) ----
     const q = new URLSearchParams(location.search);
@@ -113,6 +118,17 @@
     const CLIENT_REF = q.get('client_reference_id') || '';
     const PRODUCT = q.get('product') || '';
     const TITLE = q.get('title') || '';
+    // Presentment currency requested by the originating site (optional; the
+    // server refuses unsupported pairs and absent = the global default). The
+    // currency decides the rails: INR ⇒ UPI + domestic cards, non-INR ⇒
+    // international cards + Apple Pay. The AMOUNT is always resolved
+    // server-side — this param can pick a currency, never a price.
+    const CCY = /^[A-Za-z]{3}$/.test(q.get('currency') || '') ? q.get('currency').toUpperCase() : '';
+    // OPT-IN: redirect a dismissed checkout back to return_url with
+    // status=cancelled. Only sites that send this get the new behaviour —
+    // for everyone else (astro-love) a dismissed sheet leaves the buyer on
+    // this page with the Pay button live, exactly as before.
+    const CANCEL_REDIRECT = q.get('cancel_redirect') === '1';
     // Optional brand param (e.g. &brand=AnswerMonk): a third-party product sells
     // under its own name while DREAMPORT stays the disclosed merchant of record —
     // the Paddle/Gumroad model. Rendered as PLAIN TEXT only (textContent), so the
@@ -163,6 +179,10 @@
       }
     }
 
+    // Set the moment Razorpay hands us a completed payment: from then on the
+    // dismiss callback must never fire a 'cancelled' redirect over it.
+    let finished = false;
+
     function goBack(status, paymentId) {
       if (!RETURN_URL || !SAFE_RETURN) return false;
       const sep = RETURN_URL.includes('?') ? '&' : '?';
@@ -172,6 +192,7 @@
     }
 
     async function verify(resp) {
+      finished = true;
       setStatus('Verifying payment…');
       const v = await fetch('/verify-payment', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(resp),
@@ -188,58 +209,81 @@
         order = await fetch('/create-order', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ ref: REF, product: PRODUCT, client_reference_id: CLIENT_REF }),
+          body: JSON.stringify({ ref: REF, product: PRODUCT, client_reference_id: CLIENT_REF, currency: CCY || undefined }),
         }).then((r) => r.json());
       } catch { return setStatus('Couldn’t reach the checkout server.', 'err'); }
       if (!order || order.error || !order.id) {
-        return setStatus('Checkout isn’t configured yet — add your <b>live</b> Razorpay keys on the server.', 'err');
+        // An unsupported (product, currency) pair is a config/rollout state,
+        // not a missing-keys state — say so instead of blaming the keys.
+        const msg = order && order.error === 'unsupported currency for product'
+          ? 'This checkout can’t start in the requested currency. Please go back and try again — you’ll get a supported price.'
+          : 'Checkout isn’t configured yet — add your <b>live</b> Razorpay keys on the server.';
+        return setStatus(msg, 'err');
       }
       const price = fmt(order.amount, order.currency);
       $('amount').textContent = price;
       $('lineprice').textContent = price;
 
+      // The ORDER currency (echoed by Razorpay, authoritative) decides the
+      // rails this page offers — never the query param alone.
+      const isINR = order.currency === 'INR';
+      if (isINR) {
+        const note = document.querySelector('.applepay-note');
+        if (note) note.replaceChildren(document.createTextNode('UPI & card accepted'));
+      }
+
       const btn = $('pay-btn');
       btn.textContent = 'Pay ' + price;
       btn.disabled = false;
-      setStatus('Open in <b>Safari</b> (Apple device, non-Indian card) to pay with Apple Pay.', '');
+      setStatus(isINR
+        ? 'Pay with any UPI app or an Indian card.'
+        : 'Open in <b>Safari</b> (Apple device, non-Indian card) to pay with Apple Pay.', '');
 
       btn.onclick = () => {
+        // Methods are decided by the ORDER currency:
+        //  - INR: UPI + domestic cards. Razorpay renders UPI as Intent on
+        //    mobile and a dynamic QR on desktop (Collect is deprecated since
+        //    28 Feb 2026). Netbanking/wallets/EMI stay hidden for now.
+        //  - non-INR: exactly the historical config — card only, with Apple
+        //    Pay riding the card rail at the top for eligible Safari users
+        //    (and Google Pay's card wallet where Razorpay has enabled it).
+        const hide = [
+          { method: 'netbanking' },
+          { method: 'wallet' },
+          { method: 'paylater' },
+          { method: 'emi' },
+          { method: 'cardless_emi' },
+        ];
+        if (!isINR) hide.unshift({ method: 'upi' });
         const rzp = new Razorpay({
           key: order.key_id,
           order_id: order.id,
           name: BRAND || 'CareCompass',
           description: ITEM_NAME,
-          // Prefill RESTORED (2026-08-06, owner decision): without it Razorpay
-          // shows its own contact screen before the payment methods, which
-          // costs a step. With it, the first screen is the payment methods —
-          // Apple Pay included — so an eligible Safari buyer is one tap away.
-          //
-          // These are placeholders, NOT the buyer's identity. For Apple Pay the
-          // buyer's real details come from Apple via the payment entity, so the
-          // placeholders should never reach the ledger on that path; for a
-          // typed card payment the buyer edits them on the Razorpay screen.
-          // OPEN QUESTION being answered empirically: check `email` on the next
-          // real Apple Pay payment in the purchases ledger — if it is the
-          // placeholder rather than the buyer's Apple ID, identity has to come
-          // from somewhere else (collect it app-side before redirecting).
-          prefill: { email: 'buyer@example.com', contact: '9123456789' },
+          // Prefill on NON-INR only (2026-08). On the Apple Pay path it keeps
+          // the buyer one tap away (2026-08-06 owner decision): the first
+          // screen is the payment methods, and the buyer's real identity comes
+          // from Apple via the payment entity. On an INR order the same
+          // placeholders would be actively harmful: Razorpay treats a contact
+          // without a country code as +1 (US), and a UPI/typed-card buyer's
+          // junk contact would flow into the ledger — so Indian buyers get
+          // Razorpay's own contact screen and enter their real details.
+          ...(isINR ? {} : { prefill: { email: 'buyer@example.com', contact: '9123456789' } }),
           theme: { color: '#0d9488' },
-          // Hide everything EXCEPT card so the checkout isn't wrapped in a
-          // collapsible "Cards" block. Apple Pay rides on the card rail and then
-          // shows at the TOP of the first screen for eligible Safari users.
-          config: {
-            display: {
-              hide: [
-                { method: 'upi' },
-                { method: 'netbanking' },
-                { method: 'wallet' },
-                { method: 'paylater' },
-                { method: 'emi' },
-                { method: 'cardless_emi' },
-              ],
-            },
-          },
+          config: { display: { hide } },
           handler: verify,
+          modal: {
+            // OPT-IN (cancel_redirect=1, sent by AnswerMonk only): a buyer who
+            // closes the sheet goes BACK to the originating site (which
+            // re-verifies server-side and shows the not-paid state) instead of
+            // stranding here. UPI makes abandonment common: an intent hop into
+            // a UPI app can be given up mid-way. If the payment actually
+            // completed, the originating site's verify poll / reconcile sweep
+            // still picks it up — 'cancelled' is a UX signal, never a verdict.
+            // Without the param (astro-love), dismissal keeps the buyer on
+            // this page with the Pay button live, exactly as it always has.
+            ondismiss: () => { if (CANCEL_REDIRECT && !finished) goBack('cancelled'); },
+          },
         });
         rzp.on('payment.failed', (e) => { setStatus('Payment didn’t go through — please try again.', 'err'); log('error: ' + JSON.stringify(e?.error || e)); });
         rzp.open();
